@@ -2,7 +2,13 @@ import express from 'express';
 import { execSync } from 'child_process';
 import os from 'os';
 import { createClient } from '@supabase/supabase-js';
+import { requireAuth } from '../middleware/auth.js';
 import { PresenceService } from '../services/presence.js';
+import {
+  isVectraForgeEnabled,
+  vfGetJobsSummary,
+  vfListLlmConnections,
+} from '../services/vectraforgeClient.js';
 
 const supabaseUrl = process.env.SUPABASE_URL || 'http://localhost:54321';
 const supabaseAnonKey = process.env.SUPABASE_ANON_KEY || 'dummy';
@@ -98,7 +104,41 @@ router.get('/theme', (req, res) => {
   res.json({ systemTheme });
 });
 
+router.get('/models', requireAuth, async (req, res) => {
+  if (!isVectraForgeEnabled()) {
+    return res.json({ models: [] });
+  }
+  try {
+    const models = await vfListLlmConnections();
+    return res.json({ models });
+  } catch (err) {
+    console.error('[System Models Error]:', err.message);
+    return res.status(503).json({ error: 'Could not retrieve available AI models.', models: [] });
+  }
+});
+
 router.get('/queue', async (req, res) => {
+  if (isVectraForgeEnabled()) {
+    try {
+      const summary = await vfGetJobsSummary();
+      return res.json({
+        max_concurrent: parseInt(process.env.MAX_CONCURRENT_QUERIES || '1', 10),
+        active_queries: Number(summary.running_count || 0),
+        queued_queries: Number(summary.queued_count || 0),
+        offline: false,
+        source: 'vectraforge',
+      });
+    } catch (err) {
+      console.error('[VectraForge Queue Status Error]:', err.message);
+      return res.status(503).json({
+        error: 'The VectraForge AI engine is currently unreachable.',
+        max_concurrent: parseInt(process.env.MAX_CONCURRENT_QUERIES || '1', 10),
+        active_queries: 0,
+        queued_queries: 0,
+        offline: true,
+      });
+    }
+  }
   const ragUrl = process.env.RAG_SERVICE_URL || 'http://localhost:8000';
   try {
     const response = await fetch(`${ragUrl}/system/queue-status`, {

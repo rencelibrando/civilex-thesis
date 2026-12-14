@@ -201,13 +201,13 @@ kill_existing_processes() {
     rm -f "$pid_file"
   done
 
-  # Terminate stray dev processes matching command patterns
-  pkill -9 -f "next dev" 2>/dev/null || true
-  pkill -9 -f "nodemon index.js" 2>/dev/null || true
+  # Terminate stray dev processes scoped to this repository root / ports to avoid hitting other projects
+  pkill -9 -f "${ROOT_DIR}/frontend" 2>/dev/null || true
+  pkill -9 -f "${ROOT_DIR}/backend-node" 2>/dev/null || true
   pkill -9 -f "uvicorn.*8000" 2>/dev/null || true
-  pkill -9 -f "uvicorn main:app" 2>/dev/null || true
-  pkill -9 -f "devtunnel host" 2>/dev/null || true
-  pkill -9 -f "start-azure-tunnel.sh" 2>/dev/null || true
+  pkill -9 -f "${ROOT_DIR}/service-rag-python" 2>/dev/null || true
+  pkill -9 -f "devtunnel host civilex-tunnel" 2>/dev/null || true
+  pkill -9 -f "${ROOT_DIR}/scripts/start-azure-tunnel.sh" 2>/dev/null || true
 
   # Release ports cleanly
   free_port_if_needed 3000 "Frontend"
@@ -237,6 +237,7 @@ start_frontend() {
   setsid bash -c "
     echo \$\$ > '${FRONTEND_PID_FILE}'
     cd '${ROOT_DIR}/frontend' || exit 1
+    export PORT=3000
     export TZ='${TZ}'
     export FORCE_COLOR=1
     export COLORTERM=truecolor
@@ -253,6 +254,7 @@ start_backend() {
   setsid bash -c "
     echo \$\$ > '${BACKEND_PID_FILE}'
     cd '${ROOT_DIR}/backend-node' || exit 1
+    export PORT=4000
     export TZ='${TZ}'
     export FORCE_COLOR=1
     export COLORTERM=truecolor
@@ -268,6 +270,7 @@ start_python() {
   setsid bash -c "
     echo \$\$ > '${PYTHON_PID_FILE}'
     cd '${ROOT_DIR}/service-rag-python' || exit 1
+    unset PORT
     export TZ='${TZ}'
     if [ -d '.venv' ]; then
       source .venv/bin/activate
@@ -283,11 +286,11 @@ start_python() {
     export HF_HUB_DISABLE_PROGRESS_BARS=1
 
     if [ -f '.venv/bin/uvicorn' ]; then
-      exec .venv/bin/uvicorn main:app --host 0.0.0.0 --port 8000 --reload --use-colors
+      exec .venv/bin/uvicorn main:app --host 0.0.0.0 --port 8000 --reload --reload-dir core --reload-dir services --use-colors
     elif [ -f 'venv/bin/uvicorn' ]; then
-      exec venv/bin/uvicorn main:app --host 0.0.0.0 --port 8000 --reload --use-colors
+      exec venv/bin/uvicorn main:app --host 0.0.0.0 --port 8000 --reload --reload-dir core --reload-dir services --use-colors
     elif command -v uvicorn >/dev/null 2>&1; then
-      exec uvicorn main:app --host 0.0.0.0 --port 8000 --reload --use-colors
+      exec uvicorn main:app --host 0.0.0.0 --port 8000 --reload --reload-dir core --reload-dir services --use-colors
     else
       echo 'Error: uvicorn executable not found in PATH or virtualenv!'
       exit 1
@@ -324,7 +327,7 @@ stop_service() {
         kill -TERM "$pid" 2>/dev/null || true
         kill -- "-$pid" 2>/dev/null || true
       fi
-      pkill -9 -f "next dev" 2>/dev/null || true
+      pkill -9 -f "${ROOT_DIR}/frontend" 2>/dev/null || true
       rm -f "${FRONTEND_PID_FILE}"
       free_port_if_needed 3000 "Frontend"
       last_action_msg="${YELLOW}[!] Stopped Frontend (Next.js)${RESET}"
@@ -336,7 +339,7 @@ stop_service() {
         kill -TERM "$pid" 2>/dev/null || true
         kill -- "-$pid" 2>/dev/null || true
       fi
-      pkill -9 -f "nodemon index.js" 2>/dev/null || true
+      pkill -9 -f "${ROOT_DIR}/backend-node" 2>/dev/null || true
       rm -f "${BACKEND_PID_FILE}"
       free_port_if_needed 4000 "Backend"
       last_action_msg="${YELLOW}[!] Stopped Backend Node.js${RESET}"
@@ -349,7 +352,7 @@ stop_service() {
         kill -- "-$pid" 2>/dev/null || true
       fi
       pkill -9 -f "uvicorn.*8000" 2>/dev/null || true
-      pkill -9 -f "uvicorn main:app" 2>/dev/null || true
+      pkill -9 -f "${ROOT_DIR}/service-rag-python" 2>/dev/null || true
       rm -f "${PYTHON_PID_FILE}"
       free_port_if_needed 8000 "Python RAG"
       last_action_msg="${YELLOW}[!] Stopped Python RAG Service${RESET}"
@@ -361,8 +364,8 @@ stop_service() {
         kill -TERM "$pid" 2>/dev/null || true
         kill -- "-$pid" 2>/dev/null || true
       fi
-      pkill -9 -f "devtunnel host" 2>/dev/null || true
-      pkill -9 -f "start-azure-tunnel.sh" 2>/dev/null || true
+      pkill -9 -f "devtunnel host civilex-tunnel" 2>/dev/null || true
+      pkill -9 -f "${ROOT_DIR}/scripts/start-azure-tunnel.sh" 2>/dev/null || true
       rm -f "${TUNNEL_PID_FILE}"
       last_action_msg="${YELLOW}[!] Stopped Azure Dev Tunnel${RESET}"
       ;;
@@ -408,7 +411,7 @@ get_tunnel_badge() {
   local pid
   pid=$(read_service_pid "${TUNNEL_PID_FILE}")
   if [ -z "$pid" ]; then
-    pid=$(pgrep -f "devtunnel host" | head -n 1)
+    pid=$(pgrep -f "devtunnel host civilex-tunnel" | head -n 1)
   fi
 
   if [ -n "$pid" ] && is_pid_alive "$pid"; then

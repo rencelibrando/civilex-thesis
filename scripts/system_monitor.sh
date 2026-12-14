@@ -251,7 +251,7 @@ update_proc_metrics() {
     p_py=$(fuser 8000/tcp 2>/dev/null | awk '{print $NF}')
   fi
   if [ -z "$p_tu" ] || ! kill -0 "$p_tu" 2>/dev/null; then
-    p_tu=$(pgrep -f "devtunnel host" 2>/dev/null | head -n 1 || true)
+    p_tu=$(pgrep -f "devtunnel host civilex-tunnel" 2>/dev/null | head -n 1 || true)
   fi
 
   FE_STATS="-"
@@ -684,7 +684,7 @@ generate_frame() {
   fi
 
   local devtunnel_pid
-  devtunnel_pid=$(pgrep -f "devtunnel host" 2>/dev/null | head -n 1 || true)
+  devtunnel_pid=$(pgrep -f "devtunnel host civilex-tunnel" 2>/dev/null | head -n 1 || true)
   if [ -n "$devtunnel_pid" ]; then
     st_tu="${GREEN}● ACTIVE ${DIM}(PID ${devtunnel_pid})${RESET}"
   else

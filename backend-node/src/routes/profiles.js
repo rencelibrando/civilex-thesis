@@ -397,7 +397,8 @@ router.patch('/me', requireAuth, async (req, res) => {
       full_name,
       avatar_url,
       notification_preferences,
-      theme_preferences
+      theme_preferences,
+      preferred_llm_connection_id
     } = req.body;
 
     // Invalidate avatar and profile cache
@@ -411,6 +412,9 @@ router.patch('/me', requireAuth, async (req, res) => {
     if (avatar_url !== undefined) updates.avatar_url = avatar_url;
     if (notification_preferences !== undefined) updates.notification_preferences = notification_preferences;
     if (theme_preferences !== undefined) updates.theme_preferences = theme_preferences;
+    if (preferred_llm_connection_id !== undefined) {
+      updates.preferred_llm_connection_id = preferred_llm_connection_id || null;
+    }
 
     // Use upsert so it creates the row if missing
     let { data, error } = await req.supabase

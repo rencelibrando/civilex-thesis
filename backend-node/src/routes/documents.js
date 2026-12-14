@@ -6,6 +6,13 @@ import { createClient } from '@supabase/supabase-js';
 import dotenv from 'dotenv';
 import { requireAuth } from '../middleware/auth.js';
 import { generateUniqueDocumentFilename } from '../utils/filename-utils.js';
+import {
+  getVectraForgeConfig,
+  isVectraForgeEnabled,
+  vfDeleteDocument,
+  vfGetDocument,
+  vfUploadDocument,
+} from '../services/vectraforgeClient.js';
 
 dotenv.config({ quiet: true });
 
@@ -97,6 +104,73 @@ const upload = multer({
   }
 });
 
+async function syncVectraForgeDocStatus(doc) {
+  if (!doc || !doc.vectraforge_document_id || !isVectraForgeEnabled()) return doc;
+  if (doc.status !== 'uploading' && doc.status !== 'extracting') return doc;
+  const { kbUserDocsId } = getVectraForgeConfig();
+  if (!kbUserDocsId) return doc;
+
+  try {
+    const vfDoc = await vfGetDocument({ kbId: kbUserDocsId, documentId: doc.vectraforge_document_id });
+    const vfStatus = String(vfDoc.status || '').toLowerCase();
+    const patch = {};
+    if (vfStatus === 'queued') {
+      patch.status = 'uploading';
+      patch.progress = Math.max(15, Number(vfDoc.progress || 15));
+    } else if (vfStatus === 'extracting' || vfStatus === 'chunking' || vfStatus === 'embedding') {
+      patch.status = 'extracting';
+      patch.progress = Math.max(25, Number(vfDoc.progress || 50));
+    } else if (vfStatus === 'ready') {
+      patch.status = 'completed';
+      patch.progress = 100;
+      const extracted = vfDoc.document?.extracted_text;
+      if (typeof extracted === 'string' && extracted.trim()) {
+        patch.extracted_text = extracted;
+      }
+    } else if (vfStatus === 'error') {
+      patch.status = 'error';
+      patch.progress = 100;
+      patch.error_message = vfDoc.error_message || 'Document extraction failed.';
+    }
+
+    if (Object.keys(patch).length > 0) {
+      await supabaseStorage.from('user_documents').update(patch).eq('id', doc.id);
+      return { ...doc, ...patch };
+    }
+  } catch (err) {
+    console.warn(`[VectraForge] Status sync failed for ${doc.id}:`, err.message);
+  }
+  return doc;
+}
+
+async function reindexDocumentViaVectraForge({ userId, docId, filename, text, previousVfDocId }) {
+  const { kbUserDocsId } = getVectraForgeConfig();
+  if (!kbUserDocsId) return null;
+  if (previousVfDocId) {
+    await vfDeleteDocument({ kbId: kbUserDocsId, documentId: previousVfDocId }).catch(() => { });
+  }
+  const baseName = (filename || 'document').replace(/\.[^/.]+$/, '');
+  const uploaded = await vfUploadDocument({
+    kbId: kbUserDocsId,
+    buffer: Buffer.from(String(text || ''), 'utf-8'),
+    filename: `${baseName}.txt`,
+    mimeType: 'text/plain; charset=utf-8',
+    metadata: {
+      visibility: 'private',
+      external_user_id: String(userId),
+      civilex_document_id: String(docId),
+    },
+  });
+  const newVfId = uploaded?.document_id || null;
+  if (newVfId) {
+    await supabaseStorage
+      .from('user_documents')
+      .update({ vectraforge_document_id: newVfId })
+      .eq('id', docId);
+  }
+  return newVfId;
+}
+
 // List documents for the authenticated user
 router.get('/', requireAuth, async (req, res) => {
   try {
@@ -113,8 +187,9 @@ router.get('/', requireAuth, async (req, res) => {
       .order('created_at', { ascending: false });
 
     if (error) throw error;
+    const synced = await Promise.all((data || []).map((d) => syncVectraForgeDocStatus(d)));
     // Map file_urls to backend document file endpoints to prevent dev tunnel notices in iframes
-    const mapped = (data || []).map((d) => ({
+    const mapped = synced.map((d) => ({
       ...d,
       file_url: toPublicFileUrl(d.file_url, d.id),
     }));
@@ -146,9 +221,10 @@ router.get('/:id', requireAuth, async (req, res) => {
       return res.status(404).json({ error: "Document not found" });
     }
 
+    const synced = await syncVectraForgeDocStatus(data);
     res.json({
-      ...data,
-      file_url: toPublicFileUrl(data.file_url, data.id),
+      ...synced,
+      file_url: toPublicFileUrl(synced.file_url, synced.id),
     });
   } catch (err) {
     console.error("Error fetching document:", err);
@@ -212,37 +288,66 @@ router.post('/upload', requireAuth, upload.single('file'), async (req, res) => {
 
     if (error) throw error;
 
-    // Notify the Python extraction service (same laptop: use fast internal localhost URL).
-    // Logged (not silent) so stuck-'uploading' docs are diagnosable; on ping failure
-    // mark the row as error instead of leaving it stuck forever.
-    const ragServiceUrl = (process.env.RAG_SERVICE_URL || 'http://localhost:8000').replace(/\/$/, '');
-    const pingController = new AbortController();
-    const pingTimeout = setTimeout(() => pingController.abort(), 10000);
-    globalFetch(`${ragServiceUrl}/extract`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ file_url: internalFileUrl, document_id: docId, filename: req.file.originalname }),
-      signal: pingController.signal,
-    })
-      .then(async (pingRes) => {
-        clearTimeout(pingTimeout);
-        if (!pingRes.ok) {
-          const text = await pingRes.text().catch(() => '');
-          console.error(`Python /extract ping failed for ${docId}: ${pingRes.status} ${text}`);
+    if (isVectraForgeEnabled() && getVectraForgeConfig().kbUserDocsId) {
+      const { kbUserDocsId } = getVectraForgeConfig();
+      vfUploadDocument({
+        kbId: kbUserDocsId,
+        buffer: req.file.buffer,
+        filename: req.file.originalname,
+        mimeType: req.file.mimetype,
+        metadata: {
+          visibility: 'private',
+          external_user_id: String(userId),
+          civilex_document_id: String(docId),
+        },
+      })
+        .then(async (vfRes) => {
+          const vfDocId = vfRes?.document_id;
+          if (vfDocId) {
+            await supabaseStorage
+              .from('user_documents')
+              .update({ vectraforge_document_id: vfDocId, progress: 20 })
+              .eq('id', docId);
+          }
+        })
+        .catch(async (err) => {
+          console.error(`VectraForge upload failed for ${docId}:`, err?.message || err);
           await supabaseStorage.from('user_documents').update({
             status: 'error',
-            error_message: 'Document extraction failed. Please ensure the analysis service is available and try again.',
+            error_message: err?.message || 'Document upload to RAG engine failed.',
           }).eq('id', docId);
-        }
+        });
+    } else {
+      // Fallback to local Python extraction service when VectraForge is disabled
+      const ragServiceUrl = (process.env.RAG_SERVICE_URL || 'http://localhost:8000').replace(/\/$/, '');
+      const pingController = new AbortController();
+      const pingTimeout = setTimeout(() => pingController.abort(), 10000);
+      globalFetch(`${ragServiceUrl}/extract`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ file_url: internalFileUrl, document_id: docId, filename: req.file.originalname }),
+        signal: pingController.signal,
       })
-      .catch(async (err) => {
-        clearTimeout(pingTimeout);
-        console.error(`Error pinging python service for ${docId}:`, err?.message || err);
-        await supabaseStorage.from('user_documents').update({
-          status: 'error',
-          error_message: 'Could not connect to the extraction service. Please ensure the analysis service is running and try again.',
-        }).eq('id', docId);
-      });
+        .then(async (pingRes) => {
+          clearTimeout(pingTimeout);
+          if (!pingRes.ok) {
+            const text = await pingRes.text().catch(() => '');
+            console.error(`Python /extract ping failed for ${docId}: ${pingRes.status} ${text}`);
+            await supabaseStorage.from('user_documents').update({
+              status: 'error',
+              error_message: 'Document extraction failed. Please ensure the analysis service is available and try again.',
+            }).eq('id', docId);
+          }
+        })
+        .catch(async (err) => {
+          clearTimeout(pingTimeout);
+          console.error(`Error pinging python service for ${docId}:`, err?.message || err);
+          await supabaseStorage.from('user_documents').update({
+            status: 'error',
+            error_message: 'Could not connect to the extraction service. Please ensure the analysis service is running and try again.',
+          }).eq('id', docId);
+        });
+    }
 
     res.status(201).json({ id: docId, file_url: fileUrl, status: 'uploading', progress: 12 });
   } catch (err) {
@@ -289,6 +394,13 @@ router.delete('/:id', requireAuth, async (req, res) => {
     if (storageError) {
       console.error("Storage delete error:", storageError);
       // We continue to delete from DB even if storage fails just in case
+    }
+
+    if (doc.vectraforge_document_id && isVectraForgeEnabled() && getVectraForgeConfig().kbUserDocsId) {
+      await vfDeleteDocument({
+        kbId: getVectraForgeConfig().kbUserDocsId,
+        documentId: doc.vectraforge_document_id,
+      }).catch((e) => console.warn('[VectraForge] Delete warning:', e.message));
     }
 
     // Delete from database
@@ -497,7 +609,7 @@ router.put(['/:id/content', '/:id/canvas'], requireAuth, async (req, res) => {
     // Verify document existence and authorization
     const { data: doc, error: fetchError } = await supabaseStorage
       .from('user_documents')
-      .select('id, user_id, filename, extracted_text, canvas_content')
+      .select('id, user_id, filename, extracted_text, canvas_content, vectraforge_document_id')
       .eq('id', docId)
       .maybeSingle();
 
@@ -548,12 +660,22 @@ router.put(['/:id/content', '/:id/canvas'], requireAuth, async (req, res) => {
 
     // Only reindex in background for RAG chat when document text actually changed
     if (textChanged) {
-      const ragServiceUrl = (process.env.RAG_SERVICE_URL || 'http://localhost:8000').replace(/\/$/, '');
-      globalFetch(`${ragServiceUrl}/reindex`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ document_id: docId, text: content }),
-      }).catch((e) => console.warn('[Reindex] Document update reindex failed:', e.message));
+      if (isVectraForgeEnabled() && getVectraForgeConfig().kbUserDocsId) {
+        reindexDocumentViaVectraForge({
+          userId,
+          docId,
+          filename: updatePayload.filename || doc.filename,
+          text: content,
+          previousVfDocId: doc.vectraforge_document_id,
+        }).catch((e) => console.warn('[VectraForge] Canvas reindex failed:', e.message));
+      } else {
+        const ragServiceUrl = (process.env.RAG_SERVICE_URL || 'http://localhost:8000').replace(/\/$/, '');
+        globalFetch(`${ragServiceUrl}/reindex`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ document_id: docId, text: content }),
+        }).catch((e) => console.warn('[Reindex] Document update reindex failed:', e.message));
+      }
     }
 
     res.json({ success: true, document: data, updated_at: nowIso });
@@ -575,7 +697,7 @@ router.post('/:id/reset', requireAuth, async (req, res) => {
 
     const { data: doc, error: fetchErr } = await req.supabase
       .from('user_documents')
-      .select('id, extracted_text')
+      .select('id, filename, extracted_text, vectraforge_document_id')
       .eq('id', docId)
       .eq('user_id', userId)
       .single();
@@ -599,12 +721,22 @@ router.post('/:id/reset', requireAuth, async (req, res) => {
 
     if (updateErr) throw updateErr;
 
-    const ragServiceUrl = (process.env.RAG_SERVICE_URL || 'http://localhost:8000').replace(/\/$/, '');
-    globalFetch(`${ragServiceUrl}/reindex`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ document_id: docId, text: originalText }),
-    }).catch((e) => console.warn('[Reindex] Reset trigger failed:', e.message));
+    if (isVectraForgeEnabled() && getVectraForgeConfig().kbUserDocsId) {
+      reindexDocumentViaVectraForge({
+        userId,
+        docId,
+        filename: doc.filename,
+        text: originalText,
+        previousVfDocId: doc.vectraforge_document_id,
+      }).catch((e) => console.warn('[VectraForge] Reset reindex failed:', e.message));
+    } else {
+      const ragServiceUrl = (process.env.RAG_SERVICE_URL || 'http://localhost:8000').replace(/\/$/, '');
+      globalFetch(`${ragServiceUrl}/reindex`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ document_id: docId, text: originalText }),
+      }).catch((e) => console.warn('[Reindex] Reset trigger failed:', e.message));
+    }
 
     res.json({ success: true, canvas_content: originalText, updated_at: nowIso });
   } catch (err) {
@@ -625,7 +757,7 @@ router.post('/:id/reindex', requireAuth, async (req, res) => {
 
     const { data: doc, error } = await req.supabase
       .from('user_documents')
-      .select('id, canvas_content, extracted_text')
+      .select('id, filename, canvas_content, extracted_text, vectraforge_document_id')
       .eq('id', docId)
       .eq('user_id', userId)
       .single();
@@ -635,13 +767,22 @@ router.post('/:id/reindex', requireAuth, async (req, res) => {
     }
 
     const textToReindex = doc.canvas_content || doc.extracted_text || '';
-    const ragServiceUrl = (process.env.RAG_SERVICE_URL || 'http://localhost:8000').replace(/\/$/, '');
-
-    globalFetch(`${ragServiceUrl}/reindex`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ document_id: docId, text: textToReindex }),
-    }).catch((e) => console.warn('[Reindex] Trigger failed:', e.message));
+    if (isVectraForgeEnabled() && getVectraForgeConfig().kbUserDocsId) {
+      reindexDocumentViaVectraForge({
+        userId,
+        docId,
+        filename: doc.filename,
+        text: textToReindex,
+        previousVfDocId: doc.vectraforge_document_id,
+      }).catch((e) => console.warn('[VectraForge] Reindex failed:', e.message));
+    } else {
+      const ragServiceUrl = (process.env.RAG_SERVICE_URL || 'http://localhost:8000').replace(/\/$/, '');
+      globalFetch(`${ragServiceUrl}/reindex`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ document_id: docId, text: textToReindex }),
+      }).catch((e) => console.warn('[Reindex] Trigger failed:', e.message));
+    }
 
     res.json({ success: true, message: "Reindexing queued" });
   } catch (err) {
@@ -868,13 +1009,23 @@ router.post('/create-from-template', requireAuth, async (req, res) => {
 
     if (insertError) throw insertError;
 
-    // Asynchronously notify Python service to vectorize and index document for chat
-    const ragServiceUrl = (process.env.RAG_SERVICE_URL || 'http://localhost:8000').replace(/\/$/, '');
-    globalFetch(`${ragServiceUrl}/reindex`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ document_id: docId, text: content }),
-    }).catch((e) => console.warn('[Reindex] Template creation reindex failed:', e.message));
+    // Asynchronously notify RAG service to vectorize and index document for chat
+    if (isVectraForgeEnabled() && getVectraForgeConfig().kbUserDocsId) {
+      reindexDocumentViaVectraForge({
+        userId,
+        docId,
+        filename,
+        text: content,
+        previousVfDocId: null,
+      }).catch((e) => console.warn('[VectraForge] Template reindex failed:', e.message));
+    } else {
+      const ragServiceUrl = (process.env.RAG_SERVICE_URL || 'http://localhost:8000').replace(/\/$/, '');
+      globalFetch(`${ragServiceUrl}/reindex`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ document_id: docId, text: content }),
+      }).catch((e) => console.warn('[Reindex] Template creation reindex failed:', e.message));
+    }
 
     res.status(201).json({
       ...newDoc,

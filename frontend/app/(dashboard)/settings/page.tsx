@@ -21,6 +21,14 @@ import { PasswordChecklist } from "@/components/auth/password-checklist";
 
 type SaveStatus = "idle" | "saving" | "saved" | "error";
 
+interface AvailableLlmModel {
+  id: string;
+  name: string;
+  provider: string;
+  model_id: string;
+  is_default?: boolean;
+}
+
 export default function SettingsPage() {
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
@@ -31,6 +39,8 @@ export default function SettingsPage() {
   const [saveStatus, setSaveStatus] = useState<SaveStatus>("idle");
   const [isUploadingAvatar, setIsUploadingAvatar] = useState(false);
   const [avatarFeedback, setAvatarFeedback] = useState<{ type: "success" | "error"; message: string } | null>(null);
+  const [availableModels, setAvailableModels] = useState<AvailableLlmModel[]>([]);
+  const [preferredLlmId, setPreferredLlmId] = useState<string>("");
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Password change state (requires current password verification)
@@ -118,6 +128,7 @@ export default function SettingsPage() {
           }
 
           setName(data.full_name || session.user.user_metadata?.full_name || "");
+          setPreferredLlmId(data.preferred_llm_connection_id || "");
           const resolvedAvatar = data.avatar_url || metaAvatar;
           setAvatarUrl(resolvedAvatar);
 
@@ -130,6 +141,17 @@ export default function SettingsPage() {
         } else if (!cached || cached.id !== session.user.id) {
           setName(session.user.user_metadata?.full_name || "");
           setAvatarUrl(metaAvatar);
+        }
+
+        const modelsRes = await fetch(apiUrl("/api/system/models"), {
+          headers: { Authorization: `Bearer ${session.access_token}` },
+          cache: "no-store",
+        }).catch(() => null);
+        if (modelsRes && modelsRes.ok) {
+          const modelsData = await modelsRes.json().catch(() => null);
+          if (Array.isArray(modelsData?.models)) {
+            setAvailableModels(modelsData.models);
+          }
         }
       } catch (err) {
         console.error("Failed to load profile", err);
@@ -351,6 +373,7 @@ export default function SettingsPage() {
         },
         body: JSON.stringify({
           full_name: name,
+          preferred_llm_connection_id: preferredLlmId || null,
         }),
         signal: controller.signal,
       }).catch(() => null);
@@ -365,6 +388,7 @@ export default function SettingsPage() {
           },
           body: JSON.stringify({
             full_name: name,
+            preferred_llm_connection_id: preferredLlmId || null,
           })
         }).catch(() => null);
       }
@@ -623,6 +647,30 @@ export default function SettingsPage() {
                   disabled
                 />
               </div>
+
+              {availableModels.length > 0 && (
+                <div className="space-y-2 md:col-span-2">
+                  <div className="flex items-center justify-between">
+                    <label htmlFor="settings-preferred-llm" className="text-sm font-medium text-foreground">
+                      Preferred Legal AI Model
+                    </label>
+                    <span className="text-[11px] text-muted-foreground">Routed via VectraForge</span>
+                  </div>
+                  <select
+                    id="settings-preferred-llm"
+                    value={preferredLlmId}
+                    onChange={(e) => setPreferredLlmId(e.target.value)}
+                    className="w-full bg-background/60 dark:bg-background/40 border border-border focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary rounded-xl h-10 px-3 text-sm text-foreground"
+                  >
+                    <option value="">Workspace Default (Recommended)</option>
+                    {availableModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name} ({m.provider} / {m.model_id}){m.is_default ? " — Default" : ""}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
             </div>
           </CardContent>
           <CardFooter className="border-t border-border px-6 py-4 flex items-center justify-between bg-card/50">

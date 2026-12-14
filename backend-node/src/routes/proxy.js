@@ -1,22 +1,26 @@
 import { createProxyMiddleware } from 'http-proxy-middleware';
 import { requireAuth } from '../middleware/auth.js';
 import { PresenceService } from '../services/presence.js';
+import { isVectraForgeEnabled } from '../services/vectraforgeClient.js';
 
 export const setupProxies = (app) => {
   const ragServiceUrl = process.env.RAG_SERVICE_URL || 'http://localhost:8000';
+  const vfEnabled = isVectraForgeEnabled();
 
-  // Proxy cancel requests to Python RAG service
-  app.post(
-    '/api/chat/cancel',
-    requireAuth,
-    createProxyMiddleware({
-      target: ragServiceUrl,
-      changeOrigin: true,
-      pathRewrite: {
-        '^/api/chat/cancel': '/cancel',
-      },
-    })
-  );
+  if (!vfEnabled) {
+    // Proxy cancel requests to Python RAG service when VectraForge is disabled
+    app.post(
+      '/api/chat/cancel',
+      requireAuth,
+      createProxyMiddleware({
+        target: ragServiceUrl,
+        changeOrigin: true,
+        pathRewrite: {
+          '^/api/chat/cancel': '/cancel',
+        },
+      })
+    );
+  }
 
   // Proxy fast non-LLM English <-> Tagalog translation requests to Python RAG service
   app.post(
@@ -117,9 +121,11 @@ export const setupProxies = (app) => {
     },
   });
 
-  app.post('/api/chat', requireAuth, sseProxy({ '^/api/chat': '/search' }));
-  app.get('/api/chat/stream/active', requireAuth, sseProxy({ '^/api/chat/stream/active': '/stream/active' }));
-  app.get('/api/chat/stream/:jobId', requireAuth, sseProxy({ '^/api/chat/stream': '/stream' }));
+  if (!vfEnabled) {
+    app.post('/api/chat', requireAuth, sseProxy({ '^/api/chat': '/search' }));
+    app.get('/api/chat/stream/active', requireAuth, sseProxy({ '^/api/chat/stream/active': '/stream/active' }));
+    app.get('/api/chat/stream/:jobId', requireAuth, sseProxy({ '^/api/chat/stream': '/stream' }));
+  }
 
 
   const supabaseUrl = process.env.SUPABASE_URL || 'http://localhost:54321';

@@ -155,9 +155,14 @@ jobs:
           {
             echo "build_args<<EOF"
             if [ "${{ matrix.target.service }}" = "frontend" ]; then
+              ANON_KEY="${{ secrets.NEXT_PUBLIC_SUPABASE_ANON_KEY || vars.NEXT_PUBLIC_SUPABASE_ANON_KEY }}"
+              if [ -z "${{ vars.NEXT_PUBLIC_SUPABASE_URL }}" ] || [ -z "$ANON_KEY" ]; then
+                echo "Error: NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY must be set."
+                exit 1
+              fi
               echo "BACKEND_URL=http://civilex-backend:4000"
               echo "NEXT_PUBLIC_SUPABASE_URL=${{ vars.NEXT_PUBLIC_SUPABASE_URL }}"
-              echo "NEXT_PUBLIC_SUPABASE_ANON_KEY=${{ vars.NEXT_PUBLIC_SUPABASE_ANON_KEY }}"
+              echo "NEXT_PUBLIC_SUPABASE_ANON_KEY=${ANON_KEY}"
               echo "NEXT_PUBLIC_API_URL=${{ vars.NEXT_PUBLIC_API_URL }}"
               echo "NEXT_PUBLIC_BACKEND_URL=${{ vars.NEXT_PUBLIC_BACKEND_URL || vars.NEXT_PUBLIC_API_URL }}"
             elif [ "${{ matrix.target.service }}" = "rag-api" ]; then

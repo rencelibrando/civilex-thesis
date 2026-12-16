@@ -1,5 +1,4 @@
 import type { NextConfig } from "next";
-import path from "path";
 
 const backendUrl =
   process.env.BACKEND_URL ||
@@ -9,7 +8,7 @@ const backendUrl =
 
 const nextConfig: NextConfig = {
   turbopack: {
-    root: path.resolve(process.cwd(), ".."),
+    root: process.cwd(),
   },
   // Output standalone build for containers when explicitly requested
   output: process.env.BUILD_STANDALONE === "true" ? "standalone" : undefined,

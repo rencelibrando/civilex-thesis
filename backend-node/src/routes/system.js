@@ -1,8 +1,9 @@
+import crypto from 'crypto';
 import express from 'express';
 import { execSync } from 'child_process';
 import os from 'os';
 import { createClient } from '@supabase/supabase-js';
-import { requireAuth } from '../middleware/auth.js';
+import { evictUserFromAuthCache, requireAuth } from '../middleware/auth.js';
 import { PresenceService } from '../services/presence.js';
 import {
   isVectraForgeEnabled,
@@ -247,6 +248,46 @@ router.get('/status', async (req, res) => {
     queue: ragQueue,
     onlineUsers,
   });
+});
+
+function requireCivilexControlKey(req, res, next) {
+  const configured = String(process.env.CIVILEX_INTERNAL_CONTROL_KEY || '').trim();
+  if (!configured) {
+    return res.status(503).json({
+      error: 'CIVIL-LEX internal control key is not configured.',
+      code: 'CONTROL_KEY_UNCONFIGURED',
+    });
+  }
+  const incoming = String(req.headers['x-civilex-control-key'] || '').trim();
+  const a = Buffer.from(incoming, 'utf8');
+  const b = Buffer.from(configured, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return res.status(403).json({
+      error: 'Valid internal control key required.',
+      code: 'FORBIDDEN',
+    });
+  }
+  return next();
+}
+
+router.get('/internal/presence', requireCivilexControlKey, async (_req, res) => {
+  try {
+    const data = await PresenceService.getOnlineUsers();
+    return res.json(data);
+  } catch (err) {
+    console.error('[Internal Presence Error]:', err.message);
+    return res.status(500).json({ error: 'Failed to load presence.', onlineCount: 0, users: [] });
+  }
+});
+
+router.post('/internal/users/:userId/revoke', requireCivilexControlKey, (req, res) => {
+  const userId = String(req.params.userId || '').trim();
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(userId)) {
+    return res.status(400).json({ error: 'Invalid userId UUID.', code: 'INVALID_UUID' });
+  }
+  const evictedTokens = evictUserFromAuthCache(userId);
+  PresenceService.setOffline(userId);
+  return res.json({ ok: true, user_id: userId, evicted_tokens: evictedTokens });
 });
 
 export default router;

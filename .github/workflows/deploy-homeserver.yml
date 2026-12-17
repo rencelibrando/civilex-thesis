@@ -292,7 +292,13 @@ jobs:
           export GHCR_OWNER="$GHCR_OWNER"
           export IMAGE_TAG="$TARGET_IMAGE_TAG"
 
-          docker compose -f docker-compose.prod.yml --env-file .env.prod pull
+          for svc in $(docker compose -f docker-compose.prod.yml --env-file .env.prod config --services); do
+            docker compose -f docker-compose.prod.yml --env-file .env.prod pull "$svc" || {
+              sleep 3
+              docker image prune -f >/dev/null 2>&1 || true
+              docker compose -f docker-compose.prod.yml --env-file .env.prod pull "$svc"
+            }
+          done
           docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --remove-orphans
 
           for attempt in $(seq 1 36); do
@@ -310,5 +316,6 @@ jobs:
           done
 
           docker compose -f docker-compose.prod.yml --env-file .env.prod ps
-          docker image prune -af --filter "until=168h"
+          docker image prune -f
+          docker image prune -af --filter "until=24h"
           REMOTE_SCRIPT

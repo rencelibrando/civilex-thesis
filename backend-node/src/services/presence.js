@@ -118,6 +118,7 @@ export class PresenceService {
           FROM auth.sessions s
           JOIN auth.users u ON u.id = s.user_id
           WHERE s.updated_at >= NOW() - INTERVAL '30 minutes'
+            AND (u.banned_until IS NULL OR u.banned_until <= NOW())
           ORDER BY s.user_id, s.updated_at DESC;
         `;
         const dbRes = await dbPool.query(dbQuery);

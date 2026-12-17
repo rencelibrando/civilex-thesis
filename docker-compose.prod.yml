@@ -74,6 +74,7 @@ services:
       RAG_SERVICE_URL: http://civilex-rag-api:8000
       SUPABASE_URL: ${SUPABASE_URL:-http://civilex-supabase-kong:8000}
       VECTRAFORGE_API_URL: ${VECTRAFORGE_API_URL:-http://vf-backend:4000}
+      CIVILEX_INTERNAL_CONTROL_KEY: ${CIVILEX_INTERNAL_CONTROL_KEY:-}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-https://civilex.vectraforge.online}
     extra_hosts:
       - "host.docker.internal:host-gateway"

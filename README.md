@@ -151,3 +151,82 @@ Terminal dashboard monitoring host hardware and application concurrency:
 - `scripts/inject-users.mjs` / `scripts/cleanup-users.mjs`: Automated mock user generators for benchmarking user presence telemetry.
 
 ---
+
+## 4. Production Self-Hosting & Infrastructure Architecture
+
+While local development runs directly from source via `./start.sh` and `npx supabase start`, production runs as a locked-down set of prebuilt containers on a bare-metal Linux home server.
+
+### How Updates Ship (Registry-Only CI/CD)
+- **Server Specs:** Bare-metal **Fedora Linux 45** (`x86_64`, 12 CPU threads, 31 GiB RAM, SELinux `Enforcing`), with the OS on an SSD and persistent data/backups on a `btrfs` HDD.
+- **Build Once, Pull Everywhere (`.github/workflows/deploy-homeserver.yml`):**
+  - Instead of keeping source code or building heavy Python/Node images on the home server, GitHub Actions detects which tier changed (`civilex-frontend`, `civilex-backend-node`, or `civilex-rag-api`), builds only those images, and pushes them to GitHub Container Registry (`ghcr.io`) tagged `:latest` and `:sha-<7chars>`.
+  - To deploy (or roll back to an earlier `sha-` tag via `workflow_dispatch`), CI copies only `docker-compose.prod.yml` and `.env.prod.example` over SSH (or Cloudflare Access SSH) into `/opt/civilex`, pulls the images, restarts unhealthy/updated containers, waits for healthchecks, and records the release in `.deploy_history`. All real secrets stay on the host in `.env.prod`.
+
+### Production Architecture
+
+At a high level, public web traffic enters through an encrypted Cloudflare Tunnel, hits the frontend and Node API gateway, and delegates AI retrieval/generation to **VectraForge's backend (`vf-backend:4000`)** while keeping databases and GPU inference completely private:
+
+```mermaid
+flowchart LR
+    Clients["Public Users (HTTPS)"] -->|"Encrypted Tunnel"| CF["Cloudflare Tunnel (cloudflared on edge-net)"]
+
+    subgraph BareMetal["Fedora 45 Home Server (SELinux Enforcing)"]
+        subgraph EdgeNet["Shared Ingress Network: edge-net"]
+            CF
+            FE["civilex-frontend (:3000)"]
+            BE["civilex-backend (:4000)"]
+            VF["VectraForge Backend (vf-backend:4000 / RAG Pipeline)"]
+            BE -->|"VECTRAFORGE_API_URL (/v1 RAG & Ingestion)"| VF
+        end
+
+        subgraph InternalNet["Private App Network: civilex-internal"]
+            FE -->|"BACKEND_URL"| BE
+            BE -->|"RAG_SERVICE_URL (Utilities / Fallback)"| RAG["civilex-rag-api (:8000)"]
+        end
+
+        subgraph SupaNet["Database Network: civilex-supabase_default"]
+            Supa["Self-Hosted Supabase (Kong, Auth, Postgres/pgvector, Storage)"]
+        end
+
+        BE --> Supa
+        RAG --> Supa
+
+        subgraph Ops["Monitoring & Backups"]
+            Monitor["Beszel, Uptime Kuma & Dozzle"]
+            Backup["Automated DB + Storage Backups"]
+        end
+    end
+
+    VF -->|"VectraForge RAG Engine -> ZeroTier VPN"| GPU["Dedicated GPU PC (LM Studio / Gemma 4)"]
+    RAG -.->|"Fallback Inference (ZeroTier)"| GPU
+    Admin["Private Admin / SSH"] -->|"ZeroTier Mesh VPN"| BareMetal
+    Backup -->|"Offsite Sync"| DR["MinIO / Cloudflare R2"]
+```
+
+### Container Hardening & Resource Limits
+
+Every service in [`docker-compose.prod.yml`](./docker-compose.prod.yml) is sandboxed so a single noisy or compromised container cannot take over the host or exhaust disk/RAM:
+
+- **Immutable App Filesystems:** `civilex-frontend` and `civilex-backend` run with `read_only: true`, meaning they cannot alter their own files at runtime. Temporary writes go to small in-memory `tmpfs` mounts marked `noexec,nosuid` so stray scripts cannot execute. (`civilex-rag-api` mounts a persistent `hf_cache:/data/hf_cache` volume for embedding weights.)
+- **Minimal Privileges & Bounded Logs:** All containers set `security_opt: [no-new-privileges:true]`, `init: true` for clean process reaping, graceful shutdown timers (`stop_grace_period`), and `json-file` log rotation (`10m` × `3` files) so logs never fill the drive.
+- **Healthcheck Startup Order:** `civilex-backend` waits for `civilex-rag-api` to report healthy, and `civilex-frontend` waits for `civilex-backend` to report healthy before receiving traffic.
+
+| Service | Writeable Storage | Graceful Stop | CPU / RAM Cap (Reserved) | Healthcheck & Startup |
+| :--- | :--- | :--- | :--- | :--- |
+| **`civilex-frontend`** | `tmpfs`: `/tmp` (`256m`), `/app/.next/cache` (`128m`, `uid=1001`) | `20s` | `1.0` CPU / `512M` (`128M` res.) | `:3000/api/health`; waits for `civilex-backend` |
+| **`civilex-backend`** | `tmpfs`: `/tmp` (`512m`), `/app/uploads` (`128m`, `uid=1000`) | `30s` | `1.5` CPU / `512M` (`128M` res.) | `:4000/health`; waits for `civilex-rag-api` |
+| **`civilex-rag-api`** | Volume: `hf_cache:/data/hf_cache` | `30s` | `4.0` CPU / `3G` (`1G` res.) | `:8000/health` (`120s` start grace); pins `OMP/MKL/TORCH_NUM_THREADS=4` |
+
+### Zero-Trust Ingress & Network Isolation
+- **No Router Port Forwarding:** Zero container `ports:` are published to the host, so nothing listens directly on the home IP or LAN.
+- **Need-to-Know Networks:**
+  - `edge-net` connects only the entrypoints (`civilex-frontend` and `civilex-backend`) to `cloudflared` (`https://<civilex-domain>`), and lets `civilex-backend` talk internally to VectraForge's `vf-backend:4000` for the RAG pipeline.
+  - `civilex-rag-api` never touches `edge-net`—it lives strictly on `civilex-internal` and `civilex-supabase_default`.
+  - GPU inference (`http://<gpu-node-zt-ip>:1234/v1`) and admin SSH run over an encrypted **ZeroTier** private mesh rather than the public internet.
+
+### Hands-Off Boot, Monitoring & Disaster Recovery
+- **Ordered Boot & Shutdown (`homelab-stacks.service`):** A `systemd` service waits for storage mounts, starts the self-hosted Supabase stack first (`docker compose up -d --wait`), lets it settle, and then brings up the app stack—tearing everything down cleanly in reverse order on reboot.
+- **Monitoring & Cleanup:** **Beszel** tracks CPU/RAM/disk health, **Uptime Kuma** checks endpoint availability, **Dozzle** streams live container logs, and CI automatically prunes stale images (`until=24h`) after each deploy.
+- **Offsite Backups:** `scripts/backup-to-r2.sh` compresses PostgreSQL dumps and Supabase Storage files and uploads snapshots to **MinIO / Cloudflare R2** with automatic retention pruning.
+
+---
